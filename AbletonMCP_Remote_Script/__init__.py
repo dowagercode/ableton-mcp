@@ -1258,7 +1258,38 @@ class AbletonMCP(ControlSurface):
         index = strict_index(params.get("cue_index"), "cue_index", len(cues))
         cue = cues[index]
         self._check_identity(cue, params.get("cue_id"), True)
-        return self._set_current_song_time(cue.time)
+        play = params.get("play", False)
+        if type(play) is not bool: raise ValueError("play must be boolean")
+        if not play:
+            return self._set_current_song_time(cue.time)
+        return self._seek_then_continue_playing(cue.time)
+
+    def _seek_then_continue_playing(self, time_val):
+        """Start playback, then seek while playing (Live ignores a stopped seek for resume)."""
+        target = finite_number(time_val, "time", 0, 1e9)
+        if self._song.is_playing: raise ValueError("Stop playback before a verified playhead seek")
+        state = {"phase": "start", "retried": False}
+        self._song.start_playing()
+        def step():
+            if state["phase"] == "start":
+                if not self._song.is_playing: return _WAIT_FOR_TICK
+                self._song.current_song_time = target
+                state["phase"] = "verify"
+                return _WAIT_FOR_TICK
+            if not self._song.is_playing:
+                raise CommandFailure("seek_not_applied", "Playback stopped before the playhead seek was verified")
+            now = float(self._song.current_song_time)
+            if target <= now < target + 8.0:
+                return {"time": now, "target": target, "is_playing": True}
+            if not state["retried"]:
+                state["retried"] = True
+                self._song.current_song_time = target
+                return _WAIT_FOR_TICK
+            raise CommandFailure("seek_not_applied", "Playhead did not reach the locator; playback stopped", {"target": target, "observed": now})
+        def cleanup(failed):
+            if failed:
+                self._song.stop_playing()
+        return DeferredOperation(step, cleanup, max_ticks=40)
 
     def _cmd_stop_all_clips(self, params):
         self._song.stop_all_clips()
