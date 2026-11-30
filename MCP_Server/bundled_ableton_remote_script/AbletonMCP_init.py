@@ -106,6 +106,9 @@ INTEGRATION_COMMANDS = {
     "get_simpler": ("_cmd_get_simpler", False),
     "edit_simpler": ("_cmd_edit_simpler", True),
     "delete_device": ("_cmd_delete_device", True),
+    "get_arrangement_clip_warp": ("_cmd_get_arrangement_clip_warp", False),
+    "edit_warp_marker": ("_cmd_edit_warp_marker", True),
+    "describe_api": ("_cmd_describe_api", False),
 
     "get_structure": ("_cmd_get_structure", False),
     "edit_structure": ("_cmd_edit_structure", True),
@@ -1701,6 +1704,110 @@ class AbletonMCP(ControlSurface):
                 raise CommandFailure("delete_unverified", "Device deletion not observed; do not automatically retry")
             return {"deleted": True, "device_path": path}
         return DeferredOperation(deleted)
+
+
+    def _resolve_arrangement_clip(self, params):
+        track, kind, index = self._resolve_track(params)
+        clips = list(getattr(track, "arrangement_clips", ()))
+        clip = clips[strict_index(params.get("clip_index"), "clip_index", len(clips))]
+        expected = params.get("expected_start_time")
+        if expected is not None and abs(float(clip.start_time) - finite_number(expected, "expected_start_time")) > 1e-4:
+            raise CommandFailure("stale_target", "Clip start time changed")
+        return track, clip
+
+    def _clip_warp_record(self, clip):
+        record = {"name": str(clip.name), "start_time": float(clip.start_time), "end_time": float(clip.end_time),
+                  "is_audio_clip": bool(clip.is_audio_clip)}
+        for attr in ("start_marker", "end_marker", "loop_start", "loop_end", "looping", "warping", "warp_mode", "file_path", "sample_rate", "sample_length", "muted"):
+            try:
+                value = getattr(clip, attr)
+                record[attr] = value if isinstance(value, (bool, int, float)) else str(value)
+            except Exception:
+                pass
+        record["warp_markers"] = self._warp_markers_from_clip(clip)[:4096]
+        return record
+
+    def _cmd_get_arrangement_clip_warp(self, params):
+        if set(params) - {"track_index", "track_type", "target_id", "expected_track_name", "clip_index", "expected_start_time"}:
+            raise ValueError("Unknown warp field")
+        track, clip = self._resolve_arrangement_clip(params)
+        return self._clip_warp_record(clip)
+
+    def _cmd_edit_warp_marker(self, params):
+        if set(params) - {"track_index", "track_type", "target_id", "expected_track_name", "clip_index", "expected_start_time", "action", "beat_time", "distance", "sample_time", "warp_mode"}:
+            raise ValueError("Unknown warp field")
+        action = params.get("action")
+        if action not in ("add", "move", "remove", "set_mode"):
+            raise ValueError("action must be add, move, remove or set_mode")
+        if "expected_start_time" not in params:
+            raise ValueError("expected_start_time is required")
+        self._check_safety("edit_warp_marker", category="edit")
+        track, clip = self._resolve_arrangement_clip(params)
+        if not clip.is_audio_clip or not clip.warping:
+            raise ValueError("Clip is not a warped audio clip")
+        if action == "set_mode":
+            mode = strict_index(params.get("warp_mode"), "warp_mode")
+            available = [int(m) for m in clip.available_warp_modes]
+            if mode not in available:
+                raise ValueError("warp_mode is not available for this clip: " + str(available))
+            old = int(clip.warp_mode)
+            clip.warp_mode = mode
+            return {"action": action, "old_warp_mode": old, "warp_mode": int(clip.warp_mode), "available": available}
+        beat = finite_number(params.get("beat_time"), "beat_time")
+        before = self._warp_markers_from_clip(clip)
+        present = any(abs(m["beat_time"] - beat) < 1e-6 for m in before)
+        if action == "move":
+            if not present:
+                raise ValueError("No warp marker at that beat_time")
+            clip.move_warp_marker(beat, finite_number(params.get("distance"), "distance", -4, 4))
+        elif action == "remove":
+            if not present:
+                raise ValueError("No warp marker at that beat_time")
+            clip.remove_warp_marker(beat)
+        else:
+            if present:
+                raise ValueError("A warp marker already sits at that beat_time")
+            if "sample_time" in params:
+                seconds = finite_number(params["sample_time"], "sample_time", 0)
+            else:
+                # keep the audio where it is: the sample position this beat already plays
+                ordered = sorted(before, key=lambda m: m["beat_time"])
+                if len(ordered) < 2:
+                    raise ValueError("sample_time is required for this clip")
+                pair = next(((lo, hi) for lo, hi in zip(ordered, ordered[1:]) if lo["beat_time"] <= beat <= hi["beat_time"]),
+                            (ordered[0], ordered[1]) if beat < ordered[0]["beat_time"] else (ordered[-2], ordered[-1]))
+                lo, hi = pair
+                seconds = lo["sample_time"] + (beat - lo["beat_time"]) * (hi["sample_time"] - lo["sample_time"]) / (hi["beat_time"] - lo["beat_time"])
+            import Live
+            clip.add_warp_marker(Live.Clip.WarpMarker(seconds, beat))
+        after = self._warp_markers_from_clip(clip)
+        return {"action": action, "markers_before": len(before), "markers_after": len(after),
+                "near": [m for m in after if abs(m["beat_time"] - beat) <= 4.5]}
+
+    def _cmd_describe_api(self, params):
+        """Read-only: names and docstrings of attributes on a track, clip or device."""
+        if set(params) - {"track_index", "track_type", "target_id", "expected_track_name", "clip_index", "device_index", "match"}:
+            raise ValueError("Unknown describe field")
+        track, kind, index = self._resolve_track(params)
+        if "device_index" in params:
+            devices = list(track.devices)
+            obj = devices[strict_index(params["device_index"], "device_index", len(devices))]
+        elif "clip_index" in params:
+            obj = self._resolve_arrangement_clip(params)[1]
+        else:
+            obj = track
+        match = str(params.get("match", "")).lower()[:64]
+        found = {}
+        for name in dir(obj):
+            if name.startswith("_") or match not in name.lower():
+                continue
+            try:
+                found[name] = str(getattr(type(obj), name, None).__doc__ or "")[:400]
+            except Exception as error:
+                found[name] = "unreadable: " + str(error)[:120]
+            if len(found) >= 200:
+                break
+        return {"class": type(obj).__name__, "attributes": found}
 
 
     def _cmd_get_structure(self, params):
